@@ -1,0 +1,2 @@
+- ALWAYS refer to this source of truth document for the rover <-> MRR server communication protocol, it updates often: https://raw.githubusercontent.com/legop3/MultiRoombaRover/refs/heads/main/docs/rover-protocol.md
+- NEVER edit the MultiRoombaRover repository.
