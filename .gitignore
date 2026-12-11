@@ -1,0 +1,10 @@
+/build/
+/managed_components/
+/sdkconfig
+/sdkconfig.old
+/bench/rover
+/bench/protocol-test
+__pycache__/
+/.pio/
+/sdkconfig.*
+!/sdkconfig.defaults

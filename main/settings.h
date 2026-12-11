@@ -1,0 +1,17 @@
+#pragma once
+#include "chassis_config.h"
+#include <stdbool.h>
+
+typedef struct {
+    char name[65], description[161], color[8], host[128], ssid[33], password[65];
+    bool video, mic, speaker, output;
+    chassis_config chassis;
+} rover_settings;
+
+// Read-only after startup. Configuration writes take effect at the next boot.
+extern rover_settings rover;
+void settings_init(void);
+void settings_console_start(void);
+cJSON *settings_public(void);
+cJSON *settings_schema(void);
+const char *settings_save_management(const cJSON *doc);

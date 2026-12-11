@@ -1,0 +1,17 @@
+menu "MRR rover"
+config ROVER_NAME
+    string "Unique rover name"
+    default "p4-bench"
+config ROVER_HOST
+    string "MRR server hostname or IPv4 address"
+    default ""
+config ROVER_SSID
+    string "Wi-Fi SSID"
+    default ""
+config ROVER_PASSWORD
+    string "Wi-Fi passphrase"
+    default ""
+config ROVER_OUTPUT
+    bool "Expose GPIO2 as a toggle accessory"
+    default n
+endmenu

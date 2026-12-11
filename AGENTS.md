@@ -4,3 +4,7 @@ this dev board has a lot of built in hardware, including audio hardware and h264
 - ALWAYS refer to this source of truth document for the rover <-> MRR server communication protocol, it updates often: https://raw.githubusercontent.com/legop3/MultiRoombaRover/refs/heads/main/docs/rover-protocol.md
 - This is the MRR master repo, this is what we are making this for: https://github.com/legop3/MultiRoombaRover
 - NEVER edit the MultiRoombaRover repository.
+- A MRR testing server is available at 192.168.0.85
+  - ssh login: 
+    - user: daniel
+    - password: w
