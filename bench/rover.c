@@ -4,12 +4,6 @@
 #include <string.h>
 #include "protocol.h"
 
-static bool set_output(bool value)
-{
-    fprintf(stderr, "simulated GPIO2 = %d\n", value);
-    return true;
-}
-
 static void emit(cJSON *message)
 {
     if (message) {
@@ -28,7 +22,6 @@ int main(int argc, char **argv)
     if (argc != 3) return 1;
     rover_channel channel = {
         .name = argv[1], .management = strcmp(argv[2], "management") == 0,
-        .accessory = true, .set_output = set_output,
     };
     emit(rover_hello(&channel));
     if (!channel.management) emit(rover_state(&channel));

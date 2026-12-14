@@ -19,7 +19,7 @@ async def main():
         assert hello["type"] == "hello" and hello["name"] == "p4-test"
         if path == "/rover":
             assert json.loads(await ws.recv())["type"] == "roverState"
-            assert hello["peripherals"][0]["controls"][0]["id"] == "output"
+            assert hello["peripherals"] == []
         else:
             assert path == "/rover/management" and hello["schema"]["readOnly"]
         await ws.send(json.dumps({
@@ -28,7 +28,7 @@ async def main():
         }))
         reply = json.loads(await ws.recv())
         assert reply["type"] == "ack" and reply["id"] == "gpio-test"
-        assert reply["status"] == ("ok" if path == "/rover" else "error")
+        assert reply["status"] == "error"
         await completed.put(path)
 
     async with serve(peer, "127.0.0.1", 0) as server:

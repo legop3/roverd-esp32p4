@@ -11,10 +11,10 @@ static bool set_speaker(speaker_settings next)
     return true;
 }
 
-static bool write_pin(bool value)
+static const char *write_pin(const cJSON *request)
 {
-    output = value;
-    return true;
+    output = cJSON_IsTrue(cJSON_GetObjectItem(cJSON_GetObjectItem(request,"peripheral"),"value"));
+    return NULL;
 }
 
 static void expect_status(rover_channel *channel, const char *wire, const char *status)
@@ -29,13 +29,9 @@ static void expect_status(rover_channel *channel, const char *wire, const char *
 
 int main(void)
 {
-    rover_channel c = {.name = "bench", .set_output = write_pin};
+    rover_channel c = {.name = "bench", .accessories_command = write_pin};
     cJSON *hello = rover_hello(&c);
     assert(cJSON_GetArraySize(cJSON_GetObjectItem(hello, "peripherals")) == 0);
-    cJSON_Delete(hello);
-    c.accessory = true;
-    hello = rover_hello(&c);
-    assert(cJSON_GetArraySize(cJSON_GetObjectItem(hello, "peripherals")) == 1);
     cJSON_Delete(hello);
     const char *toggle = "{\"type\":\"peripheral\",\"id\":\"1\",\"peripheral\":"
                          "{\"id\":\"gpio\",\"control\":\"output\",\"value\":true}}";

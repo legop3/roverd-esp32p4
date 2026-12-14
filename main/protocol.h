@@ -23,8 +23,9 @@ typedef struct {
     void (*chassis_hello)(cJSON *hello);
     void (*chassis_state)(cJSON *state);
     bool management;
-    bool accessory;
-    bool (*set_output)(bool value);
+    void (*accessories_hello)(cJSON *hello);
+    void (*accessories_state)(cJSON *state);
+    const char *(*accessories_command)(const cJSON *request);
 } rover_channel;
 
 cJSON *rover_hello(const rover_channel *channel);

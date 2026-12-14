@@ -11,7 +11,4 @@ config ROVER_SSID
 config ROVER_PASSWORD
     string "Wi-Fi passphrase"
     default ""
-config ROVER_OUTPUT
-    bool "Expose GPIO2 as a toggle accessory"
-    default n
 endmenu

@@ -8,3 +8,7 @@ __pycache__/
 /.pio/
 /sdkconfig.*
 !/sdkconfig.defaults
+
+/bench/accessory-test
+
+/bench/fuel-test

@@ -1,4 +1,7 @@
+#include "esp_adc/adc_oneshot.h"
+#include "esp_adc/adc_cali_scheme.h"
 #include "chassis.h"
+#include "fuel_gauge.h"
 #include "driver/gpio.h"
 #include "driver/ledc.h"
 #include "driver/uart.h"
@@ -24,25 +27,43 @@ static unsigned char frame[FRAME_SIZE], latest[FRAME_SIZE];
 static size_t filled;
 static bool sensorPending;
 static int encL, encR, chargeMah;
-static bool needsCharge;
+static bool needsCharge, wheel_load;
+static fuel_gauge gauge;
+static int pack_mv = -1;
+static bool voltage_pending;
+static void sample_pack(int64_t t);
 static int64_t chargeRetry, waiting, brcNext, dropSince, cliffSince, seekSince;
 static int cliffPattern;
 static const char *helpReason = "";
+static const char *recovery_key(void)
+{
+    return CFG.mode == BASE_CREATE ? "needsCharge" : "cellNeedsCharge";
+}
+static void load_recovery(void)
+{
+    nvs_handle_t handle;
+    if (nvs_open("rover-base", NVS_READONLY, &handle) == ESP_OK) {
+        uint8_t value = 0;
+        nvs_get_u8(handle, recovery_key(), &value);
+        needsCharge = value != 0;
+        nvs_close(handle);
+    }
+}
 static void recovery_latch(bool value)
 {
     if (value == needsCharge)
         return;
     nvs_handle_t handle;
     if (nvs_open("rover-base", NVS_READWRITE, &handle) == ESP_OK) {
-        if (nvs_set_u8(handle, "needsCharge", value) == ESP_OK)
+        if (nvs_set_u8(handle, recovery_key(), value) == ESP_OK)
             nvs_commit(handle);
         nvs_close(handle);
     }
     needsCharge = value;
 }
 // Packet 35 codes reported by the MRR-supported Create 2 firmware.
-enum { OI_PASSIVE=2, OI_SAFE=3, OI_FULL=4 };
-static bool drive_enabled(void) { return mode==OI_SAFE || mode==OI_FULL; }
+enum { OI_PASSIVE = 2, OI_SAFE = 3, OI_FULL = 4 };
+static bool drive_enabled(void) { return mode == OI_SAFE || mode == OI_FULL; }
 static int stage, speed;
 static int64_t deadline;
 static char operation[128], resultId[128];
@@ -63,8 +84,36 @@ static bool pulse(int channel, int us)
     return ledc_set_duty(LEDC_LOW_SPEED_MODE, channel, duty) == ESP_OK &&
            ledc_update_duty(LEDC_LOW_SPEED_MODE, channel) == ESP_OK;
 }
+// ENA/ENB carry the PWM. Disable the bridge before changing the direction pair.
+static bool bridge_wheel(unsigned channel, int speed)
+{
+    static int direction[2];
+    int forward = channel ? CFG.in3 : CFG.in1;
+    int reverse = channel ? CFG.in4 : CFG.in2;
+    int sign = (speed > 0) - (speed < 0);
+    if (direction[channel] != sign || !speed) {
+        if (ledc_stop(LEDC_LOW_SPEED_MODE, channel, 0) != ESP_OK)
+            return false;
+        if (gpio_set_level(forward, sign > 0) || gpio_set_level(reverse, sign < 0))
+            return false;
+        direction[channel] = sign;
+    }
+    if (!speed)
+        return true;
+    unsigned duty = (unsigned)abs(speed) * 1023 / CFG.maxWheelSpeed;
+    return ledc_set_duty(LEDC_LOW_SPEED_MODE, channel, duty) == ESP_OK &&
+           ledc_update_duty(LEDC_LOW_SPEED_MODE, channel) == ESP_OK;
+}
 static bool wheels(int left, int right)
 {
+    if (CFG.mode == BASE_SERVO) wheel_load = left || right;
+    if (CFG.mode == BASE_SERVO && CFG.l298) {
+        if (bridge_wheel(0, left) && bridge_wheel(1, right))
+            return true;
+        bridge_wheel(0, 0);
+        bridge_wheel(1, 0);
+        return false;
+    }
     if (CFG.mode == BASE_SERVO) {
         bool a = pulse(0, CFG.leftNeutralUs + left * CFG.leftTravelUs / CFG.maxWheelSpeed);
         bool b = pulse(1, CFG.rightNeutralUs + right * CFG.rightTravelUs / CFG.maxWheelSpeed);
@@ -91,6 +140,11 @@ static void beep(bool high)
         transmit(song, sizeof(song));
     }
 }
+static void set_assist(bool active)
+{
+    if (assist!=active) accessories_docking(active);
+    assist=active;
+}
 static void observe(int contact, int charge, bool stopped)
 {
     if (!stage && contact == 1) {
@@ -105,7 +159,7 @@ static void observe(int contact, int charge, bool stopped)
         if (charge == 1) {
             if (assist)
                 beep(false);
-            assist = false;
+            set_assist(false);
             contactPending = false;
             chargeRetry = now() + 10000;
         } else if (CFG.mode == BASE_CREATE && stopped && now() >= chargeRetry) {
@@ -210,6 +264,7 @@ static void tick(void)
         bumpL = input(CFG.bumpLeftPin);
         bumpR = input(CFG.bumpRightPin);
         observe(input(CFG.dockPin), input(CFG.chargePin), false);
+        sample_pack(t);
     } else {
         if (CFG.brcPin >= 0 && t >= brcNext) {
             static bool low;
@@ -226,7 +281,7 @@ static void tick(void)
             opcode(128);
             streamDue = t + 50;
             lastRecovery = t;
-            assist = false;
+            set_assist(false);
         }
         if (streamDue && t >= streamDue) {
             stream();
@@ -300,13 +355,6 @@ static esp_err_t setup(void)
             if (!e)
                 e = gpio_set_direction(CFG.brcPin, GPIO_MODE_OUTPUT_OD);
         }
-        nvs_handle_t handle;
-        if (nvs_open("rover-base", NVS_READONLY, &handle) == ESP_OK) {
-            uint8_t value = 0;
-            nvs_get_u8(handle, "needsCharge", &value);
-            needsCharge = value != 0;
-            nvs_close(handle);
-        }
         if (!e) {
             opcode(128);
             streamDue = now() + 50;
@@ -315,19 +363,28 @@ static esp_err_t setup(void)
         return e;
     }
     ledc_timer_config_t timer = {.speed_mode = LEDC_LOW_SPEED_MODE,
-                                 .duty_resolution = LEDC_TIMER_14_BIT,
+                                 .duty_resolution = CFG.l298 ? LEDC_TIMER_10_BIT : LEDC_TIMER_14_BIT,
                                  .timer_num = LEDC_TIMER_0,
-                                 .freq_hz = 50,
+                                 .freq_hz = CFG.l298 ? 10000 : 50,
                                  .clk_cfg = LEDC_AUTO_CLK};
     esp_err_t e = ledc_timer_config(&timer);
     for (int i = 0; i < 2 && !e; i++) {
-        ledc_channel_config_t ch = {.gpio_num = i ? CFG.rightPin : CFG.leftPin,
-                                    .channel = i,
-                                    .speed_mode = LEDC_LOW_SPEED_MODE,
-                                    .timer_sel = LEDC_TIMER_0,
-                                    .duty = (unsigned)(i ? CFG.rightNeutralUs : CFG.leftNeutralUs) * 16384 /
-                                            20000};
+        int pin = CFG.l298 ? (i ? CFG.enb : CFG.ena) : (i ? CFG.rightPin : CFG.leftPin);
+        ledc_channel_config_t ch = {
+            .gpio_num = pin,
+            .channel = i,
+            .speed_mode = LEDC_LOW_SPEED_MODE,
+            .timer_sel = LEDC_TIMER_0,
+            .duty = CFG.l298 ? 0 : (unsigned)(i ? CFG.rightNeutralUs : CFG.leftNeutralUs) * 16384 / 20000};
         e = ledc_channel_config(&ch);
+    }
+    if (CFG.l298 && !e) {
+        int directions[] = {CFG.in1, CFG.in2, CFG.in3, CFG.in4};
+        for (unsigned i = 0; i < 4 && !e; i++) {
+            e = gpio_set_level(directions[i], 0);
+            if (!e)
+                e = gpio_set_direction(directions[i], GPIO_MODE_OUTPUT);
+        }
     }
     int pins[] = {CFG.dockPin, CFG.chargePin, CFG.bumpLeftPin, CFG.bumpRightPin};
     for (int i = 0; i < 4 && !e; i++)
@@ -340,6 +397,74 @@ static esp_err_t setup(void)
         }
     return e;
 }
+// GPIO49 is ADC2 channel 0 on ESP32-P4. The external equal-resistor divider halves the cell voltage.
+static adc_oneshot_unit_handle_t battery_adc;
+static adc_cali_handle_t battery_cal;
+static void battery_init(void)
+{
+    adc_oneshot_unit_init_cfg_t unit = {.unit_id = ADC_UNIT_2};
+    adc_oneshot_chan_cfg_t input = {.atten = ADC_ATTEN_DB_12, .bitwidth = ADC_BITWIDTH_DEFAULT};
+    adc_cali_curve_fitting_config_t cal = {.unit_id = ADC_UNIT_2, .chan = ADC_CHANNEL_0,
+        .atten = input.atten, .bitwidth = input.bitwidth};
+    esp_err_t err = adc_oneshot_new_unit(&unit, &battery_adc);
+    if (err == ESP_OK) err = adc_oneshot_config_channel(battery_adc, ADC_CHANNEL_0, &input);
+    if (err == ESP_OK) err = adc_cali_create_scheme_curve_fitting(&cal, &battery_cal);
+    if (err != ESP_OK) ESP_LOGW("chassis", "Battery monitor unavailable: %s", esp_err_to_name(err));
+}
+static int battery_sample(void)
+{
+    int total = 0;
+    for (int i = 0; i < 8; i++) {
+        int raw, mv;
+        if (adc_oneshot_read(battery_adc, ADC_CHANNEL_0, &raw) != ESP_OK ||
+            adc_cali_raw_to_voltage(battery_cal, raw, &mv) != ESP_OK) return -1;
+        total += mv;
+    }
+    return (2 * total + 4) / 8;
+}
+static fuel_profile saved_profile;
+
+static void load_fuel_profile(void)
+{
+    nvs_handle_t handle;
+    if (nvs_open("rover-base", NVS_READONLY, &handle) != ESP_OK) return;
+    fuel_profile profile;
+    size_t size = sizeof(profile);
+    if (nvs_get_blob(handle, "fuel-v1", &profile, &size) == ESP_OK &&
+        size == sizeof(profile) && profile.drive_sag_mv <= 200 && profile.charge_lift_mv <= 200)
+        gauge.profile = saved_profile = profile;
+    nvs_close(handle);
+}
+
+static void save_fuel_profile(int64_t now_ms)
+{
+    static int64_t next_write;
+    if (now_ms < next_write ||
+        (abs(gauge.profile.drive_sag_mv - saved_profile.drive_sag_mv) < 4 &&
+         abs(gauge.profile.charge_lift_mv - saved_profile.charge_lift_mv) < 4)) return;
+    next_write = now_ms + 600000;
+    nvs_handle_t handle;
+    if (nvs_open("rover-base", NVS_READWRITE, &handle) != ESP_OK) return;
+    if (nvs_set_blob(handle, "fuel-v1", &gauge.profile, sizeof(gauge.profile)) == ESP_OK &&
+        nvs_commit(handle) == ESP_OK) saved_profile = gauge.profile;
+    nvs_close(handle);
+}
+static void sample_pack(int64_t t)
+{
+    static int64_t next;
+    if (!battery_cal || t < next) return;
+    next = t + 1000;
+    pack_mv = battery_sample();
+    voltage_pending = pack_mv >= 0;
+    fuel_sample(&gauge, pack_mv, charging == 1, wheel_load);
+    save_fuel_profile(t);
+    if (gauge.count >= 5 && gauge.low) recovery_latch(true);
+    if (needsCharge && gauge.count >= 5 && gauge.percent >= 20 && !wheel_load &&
+        (CFG.dockPin < 0 || dock == 1) && charging != 1) {
+        if (!waiting) waiting = t;
+        if (t - waiting >= 300000) recovery_latch(false);
+    } else waiting = 0;
+}
 void chassis_init(void)
 {
     if (CFG.mode == BASE_NONE)
@@ -347,9 +472,14 @@ void chassis_init(void)
     mutex = xSemaphoreCreateMutex();
     if (!mutex)
         return;
-    if (chassis_validate(&CFG, rover.output) || setup() != ESP_OK) {
+    if (chassis_validate(&CFG) || setup() != ESP_OK) {
         ESP_LOGE("chassis", "Hardware setup failed");
         return;
+    }
+    load_recovery();
+    if (CFG.mode == BASE_SERVO && CFG.voltageMonitor) {
+        load_fuel_profile();
+        battery_init();
     }
     ready = true;
     if (xTaskCreate(controller, "chassis", 4096, NULL, 6, NULL) != pdPASS) {
@@ -364,7 +494,7 @@ void chassis_stop(void)
     xSemaphoreTake(mutex, portMAX_DELAY);
     if (!stage)
         halt();
-    assist = false;
+    set_assist(false);
     xSemaphoreGive(mutex);
 }
 bool chassis_pause(void)
@@ -416,11 +546,11 @@ static const char *execute(const cJSON *r, const char *type)
             return "Motion blocked while docked";
         ok = wheels(clamp(l, -max, max), clamp(h, -max, max));
     } else if (!strcmp(type, "autoDock") && create) {
-        assist = false;
+        set_assist(false);
         dockError = NULL;
         ok = opcode(143);
     } else if (!strcmp(type, "cancelDocking")) {
-        assist = false;
+        set_assist(false);
         dockError = NULL;
         ok = halt();
     } else if (!strcmp(type, "dockAssist")) {
@@ -431,7 +561,7 @@ static const char *execute(const cJSON *r, const char *type)
         ok = halt();
         if (ok) {
             beep(true);
-            assist = true;
+            set_assist(true);
             dockError = NULL;
         }
     } else if (!strcmp(type, "undock")) {
@@ -449,7 +579,7 @@ static const char *execute(const cJSON *r, const char *type)
             strcpy(operation, id);
             stage = create ? 1 : 3;
             deadline = now() + 100;
-            assist = false;
+            set_assist(false);
             dockError = NULL;
         }
     } else if (create && !strcmp(type, "motors")) {
@@ -492,7 +622,7 @@ static const char *execute(const cJSON *r, const char *type)
             return "Invalid OI data";
         if (dock == 1 && !(n == 1 && (b[0] == 128 || b[0] == 131 || b[0] == 132 || b[0] == 143)))
             return "Raw command blocked while docked";
-        assist = false;
+        set_assist(false);
         ok = transmit(b, n);
         if (ok && n == 1 && (b[0] == 128 || b[0] == 131 || b[0] == 132))
             ok = stream();
@@ -538,6 +668,12 @@ void chassis_state(cJSON *s)
     flag(s, "docking", create && good ? mode == OI_PASSIVE && !dock && moving : -1);
     cJSON *bat = get(s, "battery");
     flag(bat, "charging", good ? charging : -1);
+    if (!create && good && gauge.count >= 5) {
+        cJSON_ReplaceItemInObject(bat, "percent", cJSON_CreateNumber(gauge.percent));
+        flag(bat, "low", gauge.low);
+        flag(bat, "critical", gauge.critical);
+        flag(bat, "needsCharge", needsCharge);
+    }
     if (create && good && percent >= 0) {
         cJSON_ReplaceItemInObject(bat, "percent", cJSON_CreateNumber(percent));
         flag(bat, "low", chargeMah <= CFG.warnMah);
@@ -548,14 +684,14 @@ void chassis_state(cJSON *s)
     flag(help, "needed", *helpReason != 0);
     cJSON_ReplaceItemInObject(help, "reason", cJSON_CreateString(helpReason));
     cJSON *d = cJSON_AddObjectToObject(s, "dockingStatus");
-    const char *phase = stage                           ? "undocking"
-                        : !good                         ? "unknown"
-                        : charging == 1                 ? "charging"
-                        : dock == 1                     ? "docked"
-                        : assist                        ? "assisting"
+    const char *phase = stage                                    ? "undocking"
+                        : !good                                  ? "unknown"
+                        : charging == 1                          ? "charging"
+                        : dock == 1                              ? "docked"
+                        : assist                                 ? "assisting"
                         : create && mode == OI_PASSIVE && moving ? "seeking"
-                        : dock < 0                      ? "unknown"
-                                                        : "idle";
+                        : dock < 0                               ? "unknown"
+                                                                 : "idle";
     cJSON_AddStringToObject(d, "phase", phase);
     cJSON_AddBoolToObject(d, "movementLocked", stage || dock == 1 || (create && (!good || !drive_enabled())));
     cJSON_AddBoolToObject(d, "cameraLocked", assist);
@@ -573,7 +709,9 @@ cJSON *chassis_sensor(void)
         return NULL;
     xSemaphoreTake(mutex, portMAX_DELAY);
     cJSON *r = NULL;
-    if (sensorPending && fresh() && (CFG.mode == BASE_CREATE || bumpL >= 0 || bumpR >= 0)) {
+    int mv = voltage_pending && fresh() ? pack_mv : -1;
+    voltage_pending = false;
+    if ((mv >= 0 || (sensorPending && fresh())) && (mv >= 0 || CFG.mode == BASE_CREATE || bumpL >= 0 || bumpR >= 0)) {
         r = cJSON_CreateObject();
         cJSON_AddStringToObject(r, "type", "sensor");
         struct timeval tv;
@@ -586,8 +724,15 @@ cJSON *chassis_sensor(void)
             mbedtls_base64_encode(data, sizeof(data), &len, latest, sizeof(latest));
             cJSON_AddStringToObject(r, "data", (char *)data);
         } else {
-            cJSON *s = cJSON_AddObjectToObject(r, "sensors"),
-                  *b = cJSON_AddObjectToObject(s, "bumpsAndWheelDrops");
+            cJSON *s = cJSON_AddObjectToObject(r, "sensors");
+            if (mv >= 0) {
+                cJSON_AddNumberToObject(s, "voltageMv", mv);
+                if (CFG.capacityMah && gauge.count >= 5) {
+                    cJSON_AddNumberToObject(s, "batteryCapacityMah", CFG.capacityMah);
+                    cJSON_AddNumberToObject(s, "batteryChargeMah", (CFG.capacityMah * gauge.percent + 50) / 100);
+                }
+            }
+            cJSON *b = bumpL >= 0 || bumpR >= 0 ? cJSON_AddObjectToObject(s, "bumpsAndWheelDrops") : NULL;
             if (bumpL >= 0)
                 cJSON_AddBoolToObject(b, "bumpLeft", bumpL);
             if (bumpR >= 0)

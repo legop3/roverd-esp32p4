@@ -13,6 +13,9 @@
 #include "nvs.h"
 #include "rtsp_publish.h"
 #include <stdatomic.h>
+#include <math.h>
+#include "freertos/queue.h"
+#include "freertos/stream_buffer.h"
 #include <stdlib.h>
 #include <string.h>
 
@@ -52,6 +55,69 @@ bool rover_speaker_set(speaker_settings s)
     return true;
 }
 
+// The codec has one playback clock. Mix local cues into decoded rover audio
+// before its sole writer sends a block to I²S.
+static QueueHandle_t cues;
+static StreamBufferHandle_t decoded;
+typedef struct { unsigned hz, ms; } note;
+static const note melodies[][4] = {
+    [CUE_BOOT] = {{392,90},{494,130}},
+    [CUE_WIFI] = {{587,105}},
+    [CUE_READY] = {{494,75},{587,80},{784,170}},
+};
+static const char *const cue_names[] = {"boot","Wi-Fi","MRR ready"};
+
+void rover_audio_cue(rover_cue cue)
+{
+    if (cues && rover_speaker_get().volume) xQueueSend(cues,&cue,0);
+}
+
+static void output_audio(void *arg)
+{
+    int16_t block[480];
+    const note *tone = NULL;
+    unsigned position = 0;
+    float phase = 0;
+    int64_t played[3] = {0};
+    for (;;) {
+        rover_cue cue;
+        if (!tone && xQueueReceive(cues,&cue,0) == pdTRUE) {
+            int64_t now = esp_timer_get_time();
+            if (!played[cue] || now-played[cue] > 10000000) {
+                played[cue] = now;
+                tone = melodies[cue];
+                ESP_LOGI(TAG,"Speaker cue: %s",cue_names[cue]);
+            }
+        }
+        size_t bytes = xStreamBufferReceive(decoded,block,sizeof(block),tone ? 0 : pdMS_TO_TICKS(10));
+        if (!tone && !bytes) continue;
+        if (tone) {
+            memset((uint8_t *)block+bytes,0,sizeof(block)-bytes);
+            bytes = sizeof(block);
+            for (unsigned i=0; i<480 && tone; i++) {
+                unsigned duration = tone->ms*48;
+                if (position < duration) {
+                    // Round off both ends of each note and let it decay like a soft bell.
+                    float attack = fminf(1,position/384.f);
+                    float release = (duration-position)/(float)duration;
+                    int mix = block[i] + (int)(4200*attack*release*sinf(phase));
+                    block[i] = mix>INT16_MAX ? INT16_MAX : mix<INT16_MIN ? INT16_MIN : mix;
+                    phase += tone->hz*(6.2831853f/48000.f);
+                    if (phase>=6.2831853f) phase-=6.2831853f;
+                }
+                if (++position == duration+960) {
+                    position=0; phase=0;
+                    if (!(++tone)->hz) tone=NULL;
+                }
+            }
+        }
+        if (esp_codec_dev_write(codec,block,bytes)!=0) {
+            ESP_LOGW(TAG,"Speaker output write failed");
+            vTaskDelay(pdMS_TO_TICKS(50));
+        }
+    }
+}
+
 bool rover_audio_init(i2c_master_bus_handle_t bus)
 {
     i2s_chan_handle_t tx, rx;
@@ -88,7 +154,18 @@ bool rover_audio_init(i2c_master_bus_handle_t bus)
             atomic_store(&settings, saved);
         nvs_close(nv);
     }
-    return esp_codec_dev_set_in_gain(codec, 24) == 0 && esp_codec_dev_set_out_vol(codec, rover_speaker_get().volume) == 0;
+    if (esp_codec_dev_set_in_gain(codec,rover.mic_gain_db) || esp_codec_dev_set_out_vol(codec,rover_speaker_get().volume)) return false;
+    if (rover.speaker) {
+        decoded = xStreamBufferCreate(5760,1);
+        cues = xQueueCreate(4,sizeof(rover_cue));
+        if (!decoded || !cues || xTaskCreate(output_audio,"speaker output",6144,NULL,6,NULL)!=pdPASS) {
+            if (cues) vQueueDelete(cues);
+            if (decoded) vStreamBufferDelete(decoded);
+            cues=NULL; decoded=NULL;
+            return false;
+        }
+    }
+    return true;
 }
 
 static void microphone(void *arg)
@@ -96,7 +173,7 @@ static void microphone(void *arg)
     esp_opus_enc_config_t cfg = ESP_OPUS_ENC_CONFIG_DEFAULT();
     cfg.sample_rate = 48000;
     cfg.channel = 1;
-    cfg.bitrate = 40000;
+    cfg.bitrate = rover.mic_kbps * 1000;
     cfg.complexity = 1;
     void *enc = NULL;
     int in_size = 0, out_size = 0;
@@ -210,7 +287,9 @@ static void speaker(void *arg)
                 esp_audio_dec_out_frame_t out = {.buffer = pcm, .len = 5760};
                 esp_audio_dec_info_t info = {0};
                 if (esp_opus_dec_decode(dec, &raw, &out, &info) != ESP_AUDIO_ERR_OK) continue;
-                if (esp_codec_dev_write(codec, pcm, out.decoded_size) != 0) break;
+                size_t written=0;
+                while (written<out.decoded_size)
+                    written+=xStreamBufferSend(decoded,pcm+written,out.decoded_size-written,portMAX_DELAY);
                 const int16_t *samples = (const int16_t *)pcm;
                 for (size_t i = 0; i < out.decoded_size / sizeof(*samples); i++) {
                     int amplitude = abs(samples[i]);

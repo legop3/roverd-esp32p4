@@ -14,13 +14,14 @@
 #include "chassis.h"
 #include "audio.h"
 #include "settings.h"
+#include "host_stats.h"
 #include "esp_system.h"
 #include "rtsp_publish.h"
 
 typedef struct {
     rover_channel channel;
     esp_websocket_client_handle_t ws;
-    char input[4096];
+    char input[8192];
     size_t used;
     bool receiving;
 } connection;
@@ -30,11 +31,6 @@ static char video_url[384], mic_url[400], speaker_url[400];
 static bool audio_ready;
 static i2c_master_bus_handle_t board_bus;
 static const char *TAG = "roverd";
-
-static bool set_output(bool value)
-{
-    return gpio_set_level(GPIO_NUM_2, value) == ESP_OK;
-}
 
 static void send_json(connection *c, cJSON *message)
 {
@@ -57,12 +53,15 @@ static void on_socket(void *arg, esp_event_base_t base, int32_t event, void *dat
         c->receiving = false;
         ESP_LOGI(TAG, "%s connected as %s", c->channel.management ? "Management" : "Control", c->channel.name);
         send_json(c, rover_hello(&c->channel));
-        if (!c->channel.management) send_json(c, rover_state(&c->channel));
+        if (!c->channel.management) {
+            send_json(c, rover_state(&c->channel));
+            rover_audio_cue(CUE_READY);
+        }
     } else if (event == WEBSOCKET_EVENT_DISCONNECTED) {
         c->receiving = false;
         ESP_LOGW(TAG, "%s disconnected", c->channel.management ? "Management" : "Control");
         if (!c->channel.management) chassis_stop();
-        if (c->channel.accessory) set_output(false);
+        if (!c->channel.management) accessories_disconnect();
     } else if (event == WEBSOCKET_EVENT_DATA) {
         if (frame->op_code == 1 && frame->payload_offset == 0) {
             c->used = 0;
@@ -84,7 +83,7 @@ static void on_socket(void *arg, esp_event_base_t base, int32_t event, void *dat
             cJSON *request = cJSON_ParseWithOpts(c->input, NULL, true);
             cJSON *ack = rover_command(&c->channel, request);
             const char *type = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(request, "type"));
-            bool changed = type && strcmp(type, "speaker") == 0 && ack &&
+            bool changed = type && (!strcmp(type,"speaker")||!strcmp(type,"laser")||!strcmp(type,"headlight")) && ack &&
                 strcmp(cJSON_GetObjectItemCaseSensitive(ack, "status")->valuestring, "ok") == 0;
             bool restart = type && strcmp(type, "config.set") == 0 && ack && c->channel.management &&
                 strcmp(cJSON_GetObjectItemCaseSensitive(ack, "status")->valuestring, "ok") == 0;
@@ -120,18 +119,30 @@ static void start_socket(connection *c, bool mgmt)
     }
     c->channel.video_status = rover_camera_status;
     c->channel.video_url = rover.video && video_url[0] ? video_url : NULL;
-    c->channel.accessory = rover.output && !mgmt;
-    c->channel.set_output = set_output;
+    c->channel.accessories_hello=accessories_hello;
+    c->channel.accessories_state=accessories_state;
+    c->channel.accessories_command=accessories_command;
     esp_websocket_client_config_t config = {
         .host = rover.host, .port = 65037,
         .transport = WEBSOCKET_TRANSPORT_OVER_TCP,
         .path = mgmt ? "/rover/management" : "/rover",
-        .network_timeout_ms = 5000, .reconnect_timeout_ms = 3000,
+        .task_stack = 12288, .network_timeout_ms = 5000, .reconnect_timeout_ms = 3000,
     };
     c->ws = esp_websocket_client_init(&config);
     ESP_ERROR_CHECK(c->ws ? ESP_OK : ESP_ERR_NO_MEM);
     ESP_ERROR_CHECK(esp_websocket_register_events(c->ws, WEBSOCKET_EVENT_ANY, on_socket, c));
     ESP_ERROR_CHECK(esp_websocket_client_start(c->ws));
+}
+
+static void publish_host_stats(void *arg)
+{
+    for (;;) {
+        if (esp_websocket_client_is_connected(management.ws))
+            send_json(&management, host_stats_sample());
+        else
+            host_stats_reset_interval();
+        vTaskDelay(pdMS_TO_TICKS(5000));
+    }
 }
 
 static void publish_chassis(void *arg)
@@ -154,7 +165,16 @@ static void publish_chassis(void *arg)
 
 static void on_wifi(void *arg, esp_event_base_t base, int32_t id, void *data)
 {
-    if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) chassis_stop();
+    static bool wifi_announced;
+    if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
+        accessories_disconnect();
+        wifi_announced=false;
+        chassis_stop();
+    }
+    if (base == IP_EVENT && !wifi_announced) {
+        wifi_announced=true;
+        rover_audio_cue(CUE_WIFI);
+    }
     if (base == WIFI_EVENT && (id == WIFI_EVENT_STA_START || id == WIFI_EVENT_STA_DISCONNECTED))
         esp_wifi_connect();
     if (base == IP_EVENT && !control.ws) {
@@ -163,9 +183,10 @@ static void on_wifi(void *arg, esp_event_base_t base, int32_t id, void *data)
         snprintf(speaker_url, sizeof(speaker_url), "%s-speaker", video_url);
         start_socket(&control, false);
         start_socket(&management, true);
+        xTaskCreate(publish_host_stats,"hostStats",6144,NULL,2,NULL);
+        esp_sntp_config_t clock = ESP_NETIF_SNTP_DEFAULT_CONFIG("pool.ntp.org");
+        esp_netif_sntp_init(&clock);
         if (rover.chassis.mode != BASE_NONE) {
-            esp_sntp_config_t clock = ESP_NETIF_SNTP_DEFAULT_CONFIG("pool.ntp.org");
-            esp_netif_sntp_init(&clock);
             xTaskCreate(publish_chassis,"telemetry",6144,NULL,3,NULL);
         }
         if (rover.video) xTaskCreate(rover_camera_task, "camera", 12288, board_bus, 4, NULL);
@@ -177,26 +198,23 @@ void app_main(void)
 {
     ESP_ERROR_CHECK(nvs_flash_init());
     settings_init();
+    accessories_init();
     chassis_init();
     settings_console_start();
-    if (!strlen(rover.host) || !strlen(rover.ssid) || !strlen(rover.name)) {
-        ESP_LOGI(TAG, "Configure Wi-Fi and server over USB; type help");
-        return;
-    }
-    if (rover.output) {
-        ESP_ERROR_CHECK(gpio_reset_pin(GPIO_NUM_2));
-        ESP_ERROR_CHECK(gpio_set_level(GPIO_NUM_2, 0));
-        ESP_ERROR_CHECK(gpio_set_direction(GPIO_NUM_2, GPIO_MODE_OUTPUT));
-    }
     i2c_master_bus_config_t bus = {.i2c_port = I2C_NUM_0, .sda_io_num = 7, .scl_io_num = 8,
                                    .clk_source = I2C_CLK_SRC_DEFAULT, .glitch_ignore_cnt = 7,
                                    .flags.enable_internal_pullup = true};
     ESP_ERROR_CHECK(i2c_new_master_bus(&bus, &board_bus));
     audio_ready = (rover.mic || rover.speaker) && rover_audio_init(board_bus);
     if ((rover.mic || rover.speaker) && !audio_ready) ESP_LOGW(TAG, "ES8311 audio unavailable");
+    if (audio_ready) rover_audio_cue(CUE_BOOT);
+    if (!strlen(rover.host) || !strlen(rover.ssid) || !strlen(rover.name)) {
+        ESP_LOGI(TAG, "Configure Wi-Fi and server over USB; type help");
+        return;
+    }
     ESP_ERROR_CHECK(esp_netif_init());
     ESP_ERROR_CHECK(esp_event_loop_create_default());
-    esp_netif_create_default_wifi_sta();
+    host_stats_init(esp_netif_create_default_wifi_sta());
     ESP_ERROR_CHECK(esp_hosted_init());
     ESP_ERROR_CHECK(esp_hosted_connect_to_slave());
     wifi_init_config_t init = WIFI_INIT_CONFIG_DEFAULT();

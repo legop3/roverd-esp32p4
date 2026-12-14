@@ -1,11 +1,14 @@
 #pragma once
-#include "chassis_config.h"
+#include "accessories.h"
 #include <stdbool.h>
 
 typedef struct {
     char name[65], description[161], color[8], host[128], ssid[33], password[65];
-    bool video, mic, speaker, output;
+    bool video, mic, speaker;
     chassis_config chassis;
+    int camera_fps, camera_kbps, rotation, mic_gain_db, mic_kbps;
+    accessory_config accessories;
+    int saturation, contrast, exposure_target;
 } rover_settings;
 
 // Read-only after startup. Configuration writes take effect at the next boot.

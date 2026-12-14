@@ -7,9 +7,17 @@ typedef struct {
     int brcPin, urgentMah, warnMah, fullMah;
     int mode, leftPin, rightPin, txPin, rxPin, dockPin, chargePin, bumpLeftPin, bumpRightPin;
     int leftNeutralUs, rightNeutralUs, leftTravelUs, rightTravelUs, maxWheelSpeed, activeLow;
+    int l298, ena, enb, in1, in2, in3, in4;
+    int voltageMonitor, capacityMah;
 } chassis_config;
 #define CHASSIS_DEFAULTS                                                                                     \
-    {.brcPin = -1,                                                                                           \
+    {.ena = 20,                                                                                              \
+     .enb = 21,                                                                                              \
+     .in1 = 28,                                                                                              \
+     .in2 = 29,                                                                                              \
+     .in3 = 30,                                                                                              \
+     .in4 = 31,                                                                                              \
+     .brcPin = -1,                                                                                           \
      .urgentMah = 1650,                                                                                      \
      .warnMah = 1700,                                                                                        \
      .fullMah = 2068,                                                                                        \
@@ -27,7 +35,10 @@ typedef struct {
      .rightTravelUs = -400,                                                                                  \
      .maxWheelSpeed = 200,                                                                                   \
      .activeLow = 1}
-const char *chassis_validate(const chassis_config *cfg, bool gpio2);
+const char *chassis_validate(const chassis_config *cfg);
 const char *chassis_set(chassis_config *cfg, const char *key, const char *value);
 const char *chassis_parse(chassis_config *cfg, const cJSON *doc);
 cJSON *chassis_document(const chassis_config *cfg, bool schema);
+
+bool header_pin(int pin);
+const char *chassis_pins(const chassis_config *cfg,const char *owners[55]);

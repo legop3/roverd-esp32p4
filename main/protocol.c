@@ -55,20 +55,8 @@ cJSON *rover_hello(const rover_channel *channel)
                 if (urls[i]) cJSON_AddStringToObject(stream, i == 2 ? "streamUrl" : "publishUrl", urls[i]);
             }
         }
-        cJSON *inventory = cJSON_AddArrayToObject(hello, "peripherals");
-        if (channel->accessory) {
-            cJSON *device = cJSON_CreateObject();
-            cJSON_AddItemToArray(inventory, device);
-            cJSON_AddStringToObject(device, "id", "gpio");
-            cJSON_AddStringToObject(device, "name", "Expansion header");
-            cJSON *controls = cJSON_AddArrayToObject(device, "controls");
-            cJSON *output = cJSON_CreateObject();
-            cJSON_AddItemToArray(controls, output);
-            cJSON_AddStringToObject(output, "id", "output");
-            cJSON_AddStringToObject(output, "name", "GPIO2");
-            cJSON_AddStringToObject(output, "type", "button");
-            cJSON_AddStringToObject(output, "mode", "toggle");
-        }
+        cJSON_AddArrayToObject(hello,"peripherals");
+        if(channel->accessories_hello)channel->accessories_hello(hello);
     }
     return hello;
 }
@@ -81,6 +69,7 @@ cJSON *rover_state(const rover_channel *channel)
         "\"headlightOn\":null,\"laserOn\":null,\"battery\":{\"percent\":null,"
         "\"charging\":null,\"low\":null,\"critical\":null,\"needsCharge\":null}}}");
     if (channel->chassis_state) channel->chassis_state(cJSON_GetObjectItemCaseSensitive(message,"state"));
+    if(channel->accessories_state)channel->accessories_state(cJSON_GetObjectItem(message,"state"));
     add_speaker(cJSON_GetObjectItemCaseSensitive(message, "state"), channel);
     return message;
 }
@@ -98,14 +87,10 @@ cJSON *rover_command(const rover_channel *channel, const cJSON *request)
     const char *error = "Unsupported command";
     if (channel->management && channel->save_config && equals(request, "type", "config.set"))
         error = channel->save_config(cJSON_GetObjectItemCaseSensitive(request, "config"));
-    if (!channel->management && channel->accessory && equals(request, "type", "peripheral")) {
-        const cJSON *p = cJSON_GetObjectItemCaseSensitive(request, "peripheral");
-        const cJSON *v = cJSON_GetObjectItemCaseSensitive(p, "value");
-        error = "Invalid accessory address or value";
-        if (equals(p, "id", "gpio") && equals(p, "control", "output") && cJSON_IsBool(v)) {
-            error = channel->set_output(cJSON_IsTrue(v)) ? NULL : "GPIO write failed";
-        }
-    }
+    if (!channel->management && channel->accessories_command &&
+        (equals(request,"type","peripheral") || equals(request,"type","headlight") ||
+         equals(request,"type","laser") || equals(request,"type","servo")))
+        error=channel->accessories_command(request);
     if (!channel->management && channel->speaker_set && equals(request, "type", "speaker")) {
         const cJSON *p = cJSON_GetObjectItemCaseSensitive(request, "speaker");
         const cJSON *volume = cJSON_GetObjectItemCaseSensitive(p, "volume");
