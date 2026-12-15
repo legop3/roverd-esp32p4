@@ -9,6 +9,7 @@ typedef struct {
     int camera_fps, camera_kbps, rotation, mic_gain_db, mic_kbps;
     accessory_config accessories;
     int saturation, contrast, exposure_target;
+    bool private_rover;
 } rover_settings;
 
 // Read-only after startup. Configuration writes take effect at the next boot.

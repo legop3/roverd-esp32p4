@@ -31,7 +31,14 @@ int main(void)
 {
     rover_channel c = {.name = "bench", .accessories_command = write_pin};
     cJSON *hello = rover_hello(&c);
+    assert(cJSON_IsFalse(cJSON_GetObjectItem(cJSON_GetObjectItem(hello,"private"),"enabled")));
     assert(cJSON_GetArraySize(cJSON_GetObjectItem(hello, "peripherals")) == 0);
+    cJSON_Delete(hello);
+    c.private_rover = true;
+    hello = rover_hello(&c);
+    const cJSON *privacy = cJSON_GetObjectItem(hello, "private");
+    assert(cJSON_IsTrue(cJSON_GetObjectItem(privacy, "enabled")));
+    assert(cJSON_IsObject(cJSON_GetObjectItem(privacy, "safety")));
     cJSON_Delete(hello);
     const char *toggle = "{\"type\":\"peripheral\",\"id\":\"1\",\"peripheral\":"
                          "{\"id\":\"gpio\",\"control\":\"output\",\"value\":true}}";

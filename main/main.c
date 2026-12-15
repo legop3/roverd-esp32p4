@@ -104,6 +104,7 @@ static void start_socket(connection *c, bool mgmt)
     c->channel.chassis_command = chassis_command;
     c->channel.chassis_state = chassis_state;
     c->channel.name = rover.name;
+    c->channel.private_rover = rover.private_rover;
     c->channel.management = mgmt;
     c->channel.description = rover.description;
     c->channel.color = rover.color;

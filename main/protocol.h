@@ -22,7 +22,7 @@ typedef struct {
     const char *(*chassis_command)(const cJSON *request);
     void (*chassis_hello)(cJSON *hello);
     void (*chassis_state)(cJSON *state);
-    bool management;
+    bool management, private_rover;
     void (*accessories_hello)(cJSON *hello);
     void (*accessories_state)(cJSON *state);
     const char *(*accessories_command)(const cJSON *request);

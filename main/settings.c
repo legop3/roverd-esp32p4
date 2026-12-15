@@ -68,11 +68,12 @@ void settings_init(void)
     *saved=rover;
     size_t size=sizeof(*saved);
     err=nvs_get_blob(nv,"settings-v4",saved,&size);
-    bool valid=err==ESP_OK && size==sizeof(*saved);
+    const size_t previous_size = offsetof(rover_settings, private_rover);
+    bool valid=err==ESP_OK && (size==sizeof(*saved) || size==previous_size);
     if(err==ESP_ERR_NVS_NOT_FOUND){
         size=sizeof(*saved);
         err=nvs_get_blob(nv,"settings-v3",saved,&size);
-        valid=err==ESP_OK && size==sizeof(*saved)-sizeof(int);
+        valid=err==ESP_OK && size==previous_size-sizeof(int);
         if(valid){
             unsigned char *bytes=(unsigned char*)saved;
             size_t split=offsetof(rover_settings,chassis)+offsetof(chassis_config,capacityMah);
@@ -85,7 +86,7 @@ void settings_init(void)
         const size_t delta=offsetof(rover_settings,camera_fps)-split;
         size=sizeof(*saved);
         err=nvs_get_blob(nv,"settings-v2",saved,&size);
-        valid=err==ESP_OK && (size==sizeof(*saved)-delta ||
+        valid=err==ESP_OK && (size==previous_size-delta ||
             size==offsetof(rover_settings,saturation)-delta || size==offsetof(rover_settings,accessories)-delta);
         if(valid){
             unsigned char *bytes=(unsigned char*)saved;
@@ -146,6 +147,7 @@ static cJSON *document(const rover_settings *s)
     cJSON_AddStringToObject(identity, "name", s->name);
     cJSON_AddStringToObject(identity, "description", s->description);
     cJSON_AddStringToObject(identity, "color", s->color);
+    cJSON_AddBoolToObject(identity, "private", s->private_rover);
     char url[160];
     snprintf(url, sizeof(url), "ws://%s:65037/rover", s->host);
     cJSON_AddStringToObject(cJSON_AddObjectToObject(root,"connection"), "serverUrl", url);
@@ -194,6 +196,7 @@ cJSON *settings_schema(void)
     field(identity,"name","string","Rover name",64);
     field(identity,"description","string","Description",160);
     field(identity,"color","string","Roster color (#RRGGBB)",7);
+    field(identity,"private","boolean","Private rover",0);
     field(section(p,"connection","Server connection"),"serverUrl","string","Control WebSocket URL",159);
     cJSON_AddItemToObject(p,"chassis",chassis_document(NULL,true));
     cJSON_AddItemToObject(p,"accessories",accessory_schema(&rover.accessories,&rover.chassis));
@@ -257,6 +260,11 @@ static const char *save_document(const cJSON *doc, bool usb)
         const char *password = cJSON_GetStringValue(item(wifi,"password"));
         if (!ssid || set_text(&s,"ssid",ssid)) return "Enter a Wi-Fi network name (1–32 bytes)";
         if (!password || set_text(&s,"password",password)) return "Invalid Wi-Fi password length";
+    }
+    const cJSON *privacy = item(identity,"private");
+    if (!legacy && privacy) {
+        if (!cJSON_IsBool(privacy)) return "Private rover must be on or off";
+        s.private_rover = cJSON_IsTrue(privacy);
     }
     const char *keys[] = {"name","description","color"};
     for (unsigned i = 0; i < 3; i++) {

@@ -39,6 +39,10 @@ cJSON *rover_hello(const rover_channel *channel)
         }
         cJSON_AddNullToObject(hello, "updateStatus");
     } else {
+        cJSON *privacy = cJSON_AddObjectToObject(hello, "private");
+        cJSON_AddBoolToObject(privacy, "enabled", channel->private_rover);
+        // MRR fills omitted safety overrides with its current private-rover defaults.
+        cJSON_AddObjectToObject(privacy, "safety");
         add_speaker(hello, channel);
         if (channel->chassis_hello) channel->chassis_hello(hello);
         if (channel->description) cJSON_AddStringToObject(hello, "description", channel->description);

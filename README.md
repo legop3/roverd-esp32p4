@@ -26,6 +26,8 @@ Open the board’s USB serial port at **115200 baud, 8N1, no flow control** usin
 
 For first-time setup, enter your network details under **Wi-Fi setup**, pick a name under **Rover identity**, and set the **Server connection** URL (for example, `ws://192.168.0.85:65037/rover`). Return to the top level and select **S**. The **MRR rover** menuconfig values supply first-boot defaults. USB settings persist in NVS across ordinary firmware flashes.
 
+Enable **Rover identity → Private rover** in the USB menu or MRR configuration editor, then save. On reconnect MRR applies its private-access policy and default private-rover safety settings. The option defaults to off.
+
 Once connected, use MRR’s rover management configuration editor to change the name, description, color, server URL, accessories, and camera, microphone or speaker enable flags. Saving the document reboots the rover. Wi-Fi credentials are configured over USB. Changing the name changes the rover’s identity and media paths on reconnect.
 
 Check that MRR sees the same name on both sockets and a fresh state after reconnect.
