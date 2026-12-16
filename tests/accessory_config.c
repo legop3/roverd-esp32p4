@@ -31,6 +31,25 @@ int main(void)
     assert(accessory_validate(&cfg, &base));
     assert(!chassis_set(&base, "standalone.inputs.voltageMonitor", "off"));
     assert(!accessory_validate(&cfg, &base));
+    assert(!chassis_set(&base, "standalone.driver", "drv8833"));
+    assert(wheel_pwm_channels(&base) == 4);
+    cJSON *config = chassis_document(&base, false);
+    cJSON *standalone = cJSON_GetObjectItem(config, "standalone");
+    cJSON *drv = cJSON_GetObjectItem(standalone, "drv8833");
+    cJSON_SetNumberValue(cJSON_GetObjectItem(drv, "ain1"), 20);
+    assert(!chassis_parse(&base, config));
+    assert(base.driver == DRIVE_DRV8833 && base.in1 == 20);
+    const char *owners[55] = {0};
+    assert(!chassis_pins(&base, owners) && owners[20] && !owners[21]);
+    cfg.tilt.enabled = true;
+    cfg.count = 4;
+    int pins[] = {5, 21, 22, 23};
+    for (int i = 0; i < cfg.count; i++)
+        cfg.outputs[i] = (custom_output){.enabled=true, .type=OUTPUT_SERVO, .pin=pins[i]};
+    assert(accessory_validate(&cfg, &base));
+    cfg.count--;
+    assert(!accessory_validate(&cfg, &base));
+    cJSON_Delete(config);
     cJSON_Delete(doc);
     return 0;
 }

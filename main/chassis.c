@@ -87,6 +87,15 @@ static bool pulse(int channel, int us)
 // ENA/ENB carry the PWM. Disable the bridge before changing the direction pair.
 static bool bridge_wheel(unsigned channel, int speed)
 {
+    if (CFG.driver == DRIVE_DRV8833) {
+        unsigned first = 2 * channel, active = first + (speed < 0);
+        // Force the opposite input low before enabling PWM, including on reversal.
+        esp_err_t off = ledc_stop(LEDC_LOW_SPEED_MODE, first + (speed >= 0), 0);
+        if (!speed) return ledc_stop(LEDC_LOW_SPEED_MODE, active, 0) == ESP_OK && off == ESP_OK;
+        unsigned duty = (unsigned)abs(speed) * 1023 / CFG.maxWheelSpeed;
+        return off == ESP_OK && ledc_set_duty(LEDC_LOW_SPEED_MODE, active, duty) == ESP_OK &&
+               ledc_update_duty(LEDC_LOW_SPEED_MODE, active) == ESP_OK;
+    }
     static int direction[2];
     int forward = channel ? CFG.in3 : CFG.in1;
     int reverse = channel ? CFG.in4 : CFG.in2;
@@ -107,7 +116,7 @@ static bool bridge_wheel(unsigned channel, int speed)
 static bool wheels(int left, int right)
 {
     if (CFG.mode == BASE_SERVO) wheel_load = left || right;
-    if (CFG.mode == BASE_SERVO && CFG.l298) {
+    if (CFG.mode == BASE_SERVO && CFG.driver) {
         if (bridge_wheel(0, left) && bridge_wheel(1, right))
             return true;
         bridge_wheel(0, 0);
@@ -363,23 +372,23 @@ static esp_err_t setup(void)
         return e;
     }
     ledc_timer_config_t timer = {.speed_mode = LEDC_LOW_SPEED_MODE,
-                                 .duty_resolution = CFG.l298 ? LEDC_TIMER_10_BIT : LEDC_TIMER_14_BIT,
+                                 .duty_resolution = CFG.driver ? LEDC_TIMER_10_BIT : LEDC_TIMER_14_BIT,
                                  .timer_num = LEDC_TIMER_0,
-                                 .freq_hz = CFG.l298 ? 10000 : 50,
+                                 .freq_hz = CFG.driver ? 10000 : 50,
                                  .clk_cfg = LEDC_AUTO_CLK};
     esp_err_t e = ledc_timer_config(&timer);
-    for (int i = 0; i < 2 && !e; i++) {
-        int pin = CFG.l298 ? (i ? CFG.enb : CFG.ena) : (i ? CFG.rightPin : CFG.leftPin);
+    int directions[] = {CFG.in1, CFG.in2, CFG.in3, CFG.in4};
+    for (int i = 0; i < wheel_pwm_channels(&CFG) && !e; i++) {
+        int pin = CFG.driver == DRIVE_DRV8833 ? directions[i] : CFG.driver ? (i ? CFG.enb : CFG.ena) : (i ? CFG.rightPin : CFG.leftPin);
         ledc_channel_config_t ch = {
             .gpio_num = pin,
             .channel = i,
             .speed_mode = LEDC_LOW_SPEED_MODE,
             .timer_sel = LEDC_TIMER_0,
-            .duty = CFG.l298 ? 0 : (unsigned)(i ? CFG.rightNeutralUs : CFG.leftNeutralUs) * 16384 / 20000};
+            .duty = CFG.driver ? 0 : (unsigned)(i ? CFG.rightNeutralUs : CFG.leftNeutralUs) * 16384 / 20000};
         e = ledc_channel_config(&ch);
     }
-    if (CFG.l298 && !e) {
-        int directions[] = {CFG.in1, CFG.in2, CFG.in3, CFG.in4};
+    if (CFG.driver == DRIVE_L298N && !e) {
         for (unsigned i = 0; i < 4 && !e; i++) {
             e = gpio_set_level(directions[i], 0);
             if (!e)

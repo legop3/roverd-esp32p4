@@ -6,7 +6,7 @@ ESP-IDF firmware for the Waveshare ESP32-P4-WIFI6-DB-U on MultiRoombaRover (MRR)
 
 One image supports both bases. In both modes the P4 is the MRR rover host and handles Wi-Fi, the OV5647 camera, microphone, speaker, accessories, and management.
 
-- **Standalone rover.** The P4 drives two continuous-rotation servos or two brushed DC motors through an L298N and reports readings from any sensors fitted to the chassis.
+- **Standalone rover.** The P4 drives two continuous-rotation servos or two brushed DC motors through an L298N or DRV8833 and reports readings from any sensors fitted to the chassis.
 - **Create 2 rover.** The P4 takes the place of the Raspberry Pi running roverd. It connects to the Roomba Open Interface over UART for wheel and cleaning motor commands, sensor and battery telemetry, docking, undocking, and the Roomba beeper. The Roomba supplies the mobile base and handles its onboard functions.
 
 ## Build, flash, and monitor with ESP-IDF
@@ -31,19 +31,6 @@ Enable **Rover identity → Private rover** in the USB menu or MRR configuration
 Once connected, use MRR’s rover management configuration editor to change the name, description, color, server URL, accessories, and camera, microphone or speaker enable flags. Saving the document reboots the rover. Wi-Fi credentials are configured over USB. Changing the name changes the rover’s identity and media paths on reconnect.
 
 Check that MRR sees the same name on both sockets and a fresh state after reconnect.
-
-## Optional PlatformIO build
-
-Open this folder in the PlatformIO IDE or use PlatformIO Core 6.2 or later. The waveshare-p4 environment pins the pioarduino platform with ESP-IDF 5.5.6 and targets the revision 3.1 P4 used by Waveshare’s factory image.
-
-```sh
-pio run -t menuconfig
-pio run
-```
-
-PlatformIO stores the same menu settings in sdkconfig.waveshare-p4. Its image packager omits the target revision bounds from the binary header. Use the native ESP-IDF image when checking board compatibility during first bring-up.
-
-Once the board is available, use `pio run -t upload --upload-port PORT` and `pio device monitor -p PORT`.
 
 ## Hardware scope
 
@@ -91,6 +78,11 @@ In **Rover base → Standalone rover → Wheel motor driver**, select **L298N du
 | Right | ENB → GPIO21 | IN3 → GPIO30 | IN4 → GPIO31 | OUT3 / OUT4 |
 
 Remove the ENA and ENB jumpers before connecting the PWM wires. Supply the module's motor and logic power according to its board documentation and connect module GND to P4 GND. External pull-downs on ENA/ENB keep the bridge disabled during P4 reset if the module has none. For a wheel that turns backward, swap its motor leads or swap its forward/reverse GPIO assignments. Zero speed disables the bridge and lets the wheels coast. Dock sensing, assist, undocking, and the disconnect stop use the same standalone controls as the servo driver.
+
+### DRV8833 and two brushed DC motors
+
+Select **Rover base → Standalone rover → Wheel motor driver → DRV8833 dual H-bridge**. Under **DRV8833 connections**, the default signal assignments are **GPIO28 → AIN1**, **GPIO29 → AIN2**, **GPIO30 → BIN1**, and **GPIO31 → BIN2**. The two bridge modes share the four stored input pin assignments. Connect the left motor across AOUT1/AOUT2 and the right motor across BOUT1/BOUT2. Connect motor power to VM, share ground with the P4, and make sure the breakout holds nSLEEP high to enable the bridge. Each wheel uses two PWM channels; zero speed sets both inputs low to coast. Four PWM channels remain for tilt and accessories combined.
+
 
 ### Create 2 Open Interface
 

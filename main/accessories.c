@@ -56,7 +56,7 @@ static unsigned servo_duty(int degrees)
 static esp_err_t position(double degrees)
 {
     degrees = fmin(A.tilt.maximum, fmax(A.tilt.minimum, degrees));
-    esp_err_t e = pwm(2, tilt_duty(degrees));
+    esp_err_t e = pwm(wheel_pwm_channels(&rover.chassis), tilt_duty(degrees));
     if (!e)
         angle = degrees;
     return e;
@@ -79,9 +79,9 @@ void accessories_init(void)
         angle = A.tilt.home;
         e = timer(1, 50, LEDC_TIMER_14_BIT);
         if (!e)
-            e = channel(A.tilt.pin, 2, 1, tilt_duty(angle));
+            e = channel(A.tilt.pin, wheel_pwm_channels(&rover.chassis), 1, tilt_duty(angle));
     }
-    int next = rover.chassis.mode == BASE_SERVO ? 2 : 0;
+    int next = wheel_pwm_channels(&rover.chassis) + A.tilt.enabled;
     bool pwm_started = false, servo_started = A.tilt.enabled;
     for (int i = 0; i < A.count && !e; i++) {
         custom_output *o = &A.outputs[i];
@@ -97,8 +97,6 @@ void accessories_init(void)
                 e = timer(2, 1000, LEDC_TIMER_10_BIT);
                 pwm_started = true;
             }
-            if (next == 2 && A.tilt.enabled)
-                next++;
             channels[i] = next++;
             if (!e)
                 e = channel(o->pin, channels[i], servo ? 1 : 2, 0);

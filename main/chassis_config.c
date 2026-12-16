@@ -27,7 +27,7 @@ static const field fields[] = {F(brcPin, -1, 52),
                                F(rightTravelUs, -700, 700),
                                F(maxWheelSpeed, 1, 500),
                                F(activeLow, 0, 1),
-                               F(l298, 0, 1),
+                               F(driver, 0, DRIVE_DRV8833),
                                F(ena, 0, 52),
                                F(enb, 0, 52),
                                F(in1, 0, 52),
@@ -82,8 +82,12 @@ const char *chassis_pins(const chassis_config *c, const char *owners[55])
                                          {c->chargePin, "Charging"},
                                          {c->bumpLeftPin, "Left bumper"},
                                          {c->bumpRightPin, "Right bumper"}};
-    const struct assignment *drive = c->mode == BASE_CREATE ? serial : c->l298 ? bridge : servos;
-    int count = c->mode == BASE_CREATE ? 3 : c->l298 ? 6 : 2;
+    const struct assignment *drive = c->mode == BASE_CREATE ? serial : c->driver ? bridge : servos;
+    int count = c->mode == BASE_CREATE ? 3 : c->driver ? 6 : 2;
+    if (c->mode == BASE_SERVO && c->driver == DRIVE_DRV8833) {
+        drive = bridge + 2;  // Only the four bridge inputs are connected.
+        count = 4;
+    }
     for (int i = 0; i < count + (c->mode == BASE_CREATE ? 0 : 4); i++) {
         struct assignment a = i < count ? drive[i] : sensors[i - count];
         if (a.pin < 0)
@@ -104,7 +108,7 @@ const char *chassis_validate(const chassis_config *c)
         return error;
     if (c->mode == BASE_CREATE && (c->fullMah <= c->warnMah || c->warnMah <= c->urgentMah))
         return "Expected fullMah > warnMah > urgentMah";
-    if (c->mode == BASE_SERVO && !c->l298 &&
+    if (c->mode == BASE_SERVO && !c->driver &&
         (!c->leftTravelUs || !c->rightTravelUs || c->leftNeutralUs - abs(c->leftTravelUs) < 500 ||
          c->leftNeutralUs + abs(c->leftTravelUs) > 2500 || c->rightNeutralUs - abs(c->rightTravelUs) < 500 ||
          c->rightNeutralUs + abs(c->rightTravelUs) > 2500))
@@ -113,12 +117,12 @@ const char *chassis_validate(const chassis_config *c)
 }
 static const char *legacy_parse(chassis_config *c, const cJSON *doc)
 {
-    if (!cJSON_IsObject(doc) || cJSON_GetArraySize(doc) != offsetof(chassis_config, l298) / sizeof(int))
+    if (!cJSON_IsObject(doc) || cJSON_GetArraySize(doc) != offsetof(chassis_config, driver) / sizeof(int))
         return "Expected complete chassis configuration";
     const char *v = cJSON_GetStringValue(cJSON_GetObjectItemCaseSensitive(doc, "mode"));
     if (!v || legacy_set(c, "mode", v))
         return "Invalid chassis mode";
-    for (size_t i = 0; i < COUNT && fields[i].offset < offsetof(chassis_config, l298); i++) {
+    for (size_t i = 0; i < COUNT && fields[i].offset < offsetof(chassis_config, driver); i++) {
         const field *f = &fields[i];
         const cJSON *n = cJSON_GetObjectItemCaseSensitive(doc, f->key);
         if (!cJSON_IsNumber(n) || n->valuedouble != n->valueint || n->valueint < f->min ||
@@ -139,13 +143,17 @@ typedef struct {
 } control;
 static const control controls[] = {
     {"maxWheelSpeed", "Maximum wheel speed (mm/s)", "maxWheelSpeed", NUMBER, 0},
-    {"standalone.driver", "Wheel motor driver", "l298", DRIVER, 0},
+    {"standalone.driver", "Wheel motor driver", "driver", DRIVER, 0},
     {"standalone.bridge.ena", "Left speed (ENA) GPIO", "ena", NUMBER, 0},
     {"standalone.bridge.in1", "Left forward (IN1) GPIO", "in1", NUMBER, 0},
     {"standalone.bridge.in2", "Left reverse (IN2) GPIO", "in2", NUMBER, 0},
     {"standalone.bridge.enb", "Right speed (ENB) GPIO", "enb", NUMBER, 0},
     {"standalone.bridge.in3", "Right forward (IN3) GPIO", "in3", NUMBER, 0},
     {"standalone.bridge.in4", "Right reverse (IN4) GPIO", "in4", NUMBER, 0},
+    {"standalone.drv8833.ain1", "Left forward (AIN1) GPIO", "in1", NUMBER, 0},
+    {"standalone.drv8833.ain2", "Left reverse (AIN2) GPIO", "in2", NUMBER, 0},
+    {"standalone.drv8833.bin1", "Right forward (BIN1) GPIO", "in3", NUMBER, 0},
+    {"standalone.drv8833.bin2", "Right reverse (BIN2) GPIO", "in4", NUMBER, 0},
     {"standalone.left.pin", "Signal GPIO", "leftPin", NUMBER, 0},
     {"standalone.left.neutral", "Stopped pulse (µs)", "leftNeutralUs", NUMBER, 0},
     {"standalone.left.travel", "Pulse change at full speed (µs)", "leftTravelUs", MAGNITUDE, 0},
@@ -174,6 +182,7 @@ static const struct {
     const char *key, *title;
 } groups[] = {{"standalone", "Standalone rover"},
               {"bridge", "L298N connections"},
+              {"drv8833", "DRV8833 connections"},
               {"left", "Left wheel servo"},
               {"right", "Right wheel servo"},
               {"inputs", "Sensor inputs"},
@@ -239,15 +248,16 @@ static const char *assign(chassis_config *c, const control *v, int value)
     }
     return NULL;
 }
+static const char *driver_names[] = {"servo", "l298n", "drv8833"};
+static const char *driver_labels[] = {"Continuous-rotation servos", "L298N dual H-bridge", "DRV8833 dual H-bridge"};
 static const char *select_driver(chassis_config *c, const char *name)
 {
-    if (name && !strcmp(name, "servo"))
-        c->l298 = 0;
-    else if (name && !strcmp(name, "l298n"))
-        c->l298 = 1;
-    else
-        return "Select servo or l298n";
-    return NULL;
+    for (int i = DRIVE_SERVO; name && i <= DRIVE_DRV8833; i++)
+        if (!strcmp(name, driver_names[i])) {
+            c->driver = i;
+            return NULL;
+        }
+    return "Select servo, l298n or drv8833";
 }
 const char *chassis_set(chassis_config *c, const char *key, const char *value)
 {
@@ -352,12 +362,10 @@ cJSON *chassis_document(const chassis_config *cfg, bool schema)
             if (v->kind == DRIVER) {
                 cJSON_AddStringToObject(leaf, "type", "string");
                 cJSON *options = cJSON_AddArrayToObject(leaf, "oneOf");
-                const char *values[] = {"servo", "l298n"},
-                           *labels[] = {"Continuous-rotation servos", "L298N dual H-bridge"};
-                for (int j = 0; j < 2; j++) {
+                for (int j = DRIVE_SERVO; j <= DRIVE_DRV8833; j++) {
                     cJSON *option = cJSON_CreateObject();
-                    cJSON_AddStringToObject(option, "const", values[j]);
-                    cJSON_AddStringToObject(option, "title", labels[j]);
+                    cJSON_AddStringToObject(option, "const", driver_names[j]);
+                    cJSON_AddStringToObject(option, "title", driver_labels[j]);
                     cJSON_AddItemToArray(options, option);
                 }
                 continue;
@@ -373,7 +381,7 @@ cJSON *chassis_document(const chassis_config *cfg, bool schema)
         } else {
             int n = displayed(v, *(const int *)((const char *)cfg + f->offset));
             if (v->kind == DRIVER)
-                cJSON_AddStringToObject(parent, key, n ? "l298n" : "servo");
+                cJSON_AddStringToObject(parent, key, driver_names[n]);
             else if (toggle(v))
                 cJSON_AddBoolToObject(parent, key, n);
             else
@@ -387,6 +395,7 @@ cJSON *chassis_document(const chassis_config *cfg, bool schema)
         move_branch(props, servos, "left");
         move_branch(props, servos, "right");
         move_branch(props, when(standalone, "driver", cJSON_CreateString("l298n")), "bridge");
+        move_branch(props, when(standalone, "driver", cJSON_CreateString("drv8833")), "drv8833");
         when(root, "mode", cJSON_CreateString("none"));
         for (int i = 1; i <= 2; i++) {
             cJSON *branch = when(root, "mode", cJSON_CreateString(modes[i]));
@@ -410,6 +419,9 @@ const char *chassis_parse(chassis_config *c, const cJSON *doc)
         char path[80];
         strcpy(path, v->path);
         char *key = path, *dot;
+        // The two bridge forms use the same four stored input pins. Apply only the selected form.
+        if ((!strncmp(path, "standalone.drv8833.", 19) && c->driver != DRIVE_DRV8833) ||
+            (!strncmp(path, "standalone.bridge.", 18) && c->driver == DRIVE_DRV8833)) continue;
         const cJSON *o = doc;
         while ((dot = strchr(key, '.'))) {
             *dot = 0;
@@ -418,8 +430,8 @@ const char *chassis_parse(chassis_config *c, const cJSON *doc)
         }
         const cJSON *n = cJSON_GetObjectItemCaseSensitive(o, key);
         if (!n) { // Some form versions omit conditionally hidden values.
-            if (!strcmp(v->key, "capacityMah") || !strcmp(v->key, "voltageMonitor") || !strcmp(v->key, "l298") || (!strncmp(v->path, "standalone.bridge.", 18) && !c->l298) ||
-                (c->l298 &&
+            if (!strcmp(v->key, "capacityMah") || !strcmp(v->key, "voltageMonitor") || !strcmp(v->key, "driver") || (!strncmp(v->path, "standalone.bridge.", 18) && !c->driver) ||
+                (c->driver &&
                  (!strncmp(v->path, "standalone.left.", 16) || !strncmp(v->path, "standalone.right.", 17))) ||
                 c->mode == BASE_NONE || (!strncmp(v->path, "standalone.", 11) && c->mode != BASE_SERVO) ||
                 (!strncmp(v->path, "create2.", 8) && c->mode != BASE_CREATE) ||

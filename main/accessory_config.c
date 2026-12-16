@@ -98,7 +98,7 @@ static const char *assignments(const accessory_config *c, const chassis_config *
             continue;
         if ((err = claim(owners, o->pin, o->name)))
             return err;
-        if (output_is_slider(o->type) && ++pwm > 8 - 2 * (base->mode == BASE_SERVO) - c->tilt.enabled)
+        if (output_is_slider(o->type) && ++pwm > 8 - wheel_pwm_channels(base) - c->tilt.enabled)
             return "All hardware PWM channels are assigned";
     }
     return NULL;

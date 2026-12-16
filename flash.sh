@@ -31,20 +31,23 @@ if command -v idf.py >/dev/null; then
     exec idf.py -DROVER_CHASSIS_TEST=OFF -p "$port" flash
 fi
 
-# This workstation keeps IDF in Docker and gives the host access to USB.
+# This workstation uses the same ESP-IDF image for building and USB flashing.
 mount=$(docker inspect -f '{{range .Mounts}}{{if eq .Destination "/project"}}{{.Source}}{{end}}{{end}}' p4-audio-dev 2>/dev/null || true)
 if [[ $mount != "$(pwd -P)" ]]; then
     echo "Activate ESP-IDF v5.5.6 and rerun this command." >&2
     exit 1
 fi
-if ! "$build_only"; then
-    flasher=$(command -v esptool || true)
-    flasher=${flasher:-$HOME/.platformio/penv/bin/esptool}
-    [[ -x $flasher ]] || { echo "Install esptool on the host to flash from the Docker build." >&2; exit 1; }
-fi
-docker start p4-audio-dev >/dev/null
-docker exec -w /project p4-audio-dev bash -c 'source /opt/esp/idf/export.sh >/dev/null && idf.py -DROVER_CHASSIS_TEST=OFF build'
-if ! "$build_only"; then
-    cd build
-    exec "$flasher" --chip esp32p4 -p "$port" -b 921600 write-flash @flash_args
-fi
+build_and_flash() {
+    docker start p4-audio-dev >/dev/null
+    docker exec -w /project p4-audio-dev bash -c 'source /opt/esp/idf/export.sh >/dev/null && idf.py -DROVER_CHASSIS_TEST=OFF build'
+    if "$build_only"; then return; fi
+
+    local image
+    image=$(docker inspect -f '{{.Image}}' p4-audio-dev)
+    echo "Flashing $port ..."
+    exec docker run --rm --device "$(realpath "$port"):/dev/rover" \
+        -v "$(pwd -P)/build:/firmware:ro" -w /firmware "$image" \
+        python -m esptool --chip esp32p4 -p /dev/rover -b 460800 write_flash --no-compress @flash_args
+}
+
+build_and_flash

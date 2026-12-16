@@ -98,7 +98,7 @@ void settings_init(void)
     }
     if(err==ESP_ERR_NVS_NOT_FOUND){
         const size_t identity=offsetof(rover_settings,chassis);
-        const size_t old_end=identity+offsetof(chassis_config,l298);
+        const size_t old_end=identity+offsetof(chassis_config,driver);
         const size_t media_bytes=offsetof(rover_settings,accessories)-offsetof(rover_settings,camera_fps);
         size=sizeof(*saved);
         err=nvs_get_blob(nv,"settings-v1",saved,&size);
